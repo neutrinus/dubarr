@@ -51,9 +51,18 @@ src/
   omnivoice_server.py      Flask OmniVoice TTS server. Separate process on the app's interpreter, 127.0.0.1:5051.
   verify_output.py         Manual QA helper (faster-whisper re-transcription of generated segments).
   core/
-    pipeline.py            DubbingPipeline: stages 1-7, step caching, Stage 5 checkpointing, final mix/mux.
+    pipeline.py            DubbingPipeline: the orchestrator, runs the stages below in order (no stage logic of its own).
+    workspace.py           TaskWorkspace (per-task folder, debug folder, checkpoint path, cleanup) and StepCache (job_steps).
+    episode.py             EpisodeState: what one run learns about its video, shared by every stage.
+    script_builder.py      Stage 2a: Whisper segments + diarization -> dialogue units (pure functions).
+    subtitle_sources.py    SubtitleSources: sidecar/embedded subtitles of one video, source and target languages, SDH labels.
+    speakers.py            SpeakerAnalysis: Stage 2c speaker check, shout/calm merges, energy classes, gender chain.
+    voice_refs.py          VoiceRefExtractor: Stage 4 reference clips (scoring, ZCR check, ref_<spk>[_<class>][_<n>].wav).
+    production.py          ProductionStage: Stages 5-6 (drafts, terms, voice audition, sync pool + checkpoint, mastering, mix).
+    series_update.py       After a finished episode: glossary, terms and voice bank into the series memory.
     synchronizer.py        Per-segment loop: pick length variant by estimate -> TTS -> measure -> other variant / LLM -> retry.
-    llm_engine.py          LLMManager (llama-cpp-python Gemma 3 12B GGUF, or an external server): analysis, ASR fix, drafts, refinement.
+    llm_engine.py          LLMManager: prompts, retries and parsing for analysis, ASR fix, drafts, refinement.
+    llm_backends.py        Where the LLM runs, one chat() interface: LlamaCppBackend (in-process GGUF) or ServerBackend (LLM_API_URL).
     tts_manager.py         TTSManager: reference order per line (line clip, speaker refs, last good, designed voice) + TTS calls.
     whisper_engine.py      WhisperManager (faster-whisper, large-v3; the take check uses large-v3-turbo).
     diarization_engine.py  DiarizationManager (pyannote speaker-diarization-community-1, needs HF_TOKEN).
@@ -91,7 +100,7 @@ specification/             ARCHITECTURE.md + numbered feature specs (the intende
 1. **Separation**: ffmpeg extracts stereo, Demucs `htdemucs_ft` isolates vocals.
 2. **Analysis**: pyannote diarization on the vocals, then faster-whisper transcription of the original mix (models are loaded and unloaded one at a time).
    A second Whisper pass without VAD fills long gaps (speech under noise). With series memory on, speakers are matched
-   against the series voice bank. `DubbingPipeline._create_script` assigns speakers to Whisper segments and joins them
+   against the series voice bank. `script_builder.create_script` assigns speakers to Whisper segments and joins them
    into dialogue units (whole sentences, each with a time budget).
 2b. **Media metadata**: `core/media_context.py` identifies the show/episode or movie from the path (Sonarr/Radarr naming)
    and fetches synopsis and cast (character, actor, gender) from `.nfo` files, TVmaze or TMDB. Failures only log.
@@ -113,7 +122,8 @@ specification/             ARCHITECTURE.md + numbered feature specs (the intende
    the source file is swapped in place (the original stays as `<file>.bak`). After a successful task the series memory
    (glossary, voice bank) is updated.
 
-Stages run through `DubbingPipeline._run_step`, which caches each result in `job_steps` and reuses it on retry.
+Stages run through `StepCache.run` (`core/workspace.py`), which caches each result in `job_steps` and reuses it on retry.
+What a stage learns about the video goes into the shared `EpisodeState` (`core/episode.py`), not onto the pipeline.
 
 ## Setting up and running checks
 
@@ -128,7 +138,7 @@ uv sync --group dev --python 3.10
 MOCK_MODE=1 DATA_DIR=/tmp/dubarr-data PYTHONPATH=.:src uv run pytest tests/
 
 # One test while iterating (same env):
-MOCK_MODE=1 DATA_DIR=/tmp/dubarr-data PYTHONPATH=.:src uv run pytest tests/test_pipeline.py -k refs
+MOCK_MODE=1 DATA_DIR=/tmp/dubarr-data PYTHONPATH=.:src uv run pytest tests/test_voice_refs.py -k refs
 
 # Lint: CI runs ruff check and flake8 (both must pass) and pylint (informational).
 # Keep ruff format clean too; CI does not check it.
@@ -194,6 +204,9 @@ it) in the same PR. The ones you need most often while developing:
 - **Layering** (see `specification/ARCHITECTURE.md`): HTTP and auth only in `src/api`; pipeline logic in `src/core`;
   subprocesses, DB and HTTP clients in `src/infrastructure`. In practice `core/` still calls `subprocess`/ffmpeg directly
   in several places; prefer adding to `FFmpegWrapper` over adding more of that.
+- **Stage logic goes in its stage module** (`script_builder`, `speakers`, `voice_refs`, `production`, ...), state about
+  the video in `EpisodeState`, files in the task's `TaskWorkspace`. Keep `pipeline.py` an orchestrator: don't add
+  stage methods or per-video fields to `DubbingPipeline`.
 - **Imports are flat from `src/`** (`from config import ...`, `from core.pipeline import ...`). Code runs with
   `PYTHONPATH=.:src` and the Docker workdir is `/app/src`. Don't switch to `src.`-prefixed imports piecemeal.
 - **Every heavy engine must honour `MOCK_MODE`** and must import its ML library inside `try/except ImportError`, so the
@@ -213,7 +226,7 @@ it) in the same PR. The ones you need most often while developing:
 
 - `config.py` runs at import time: it prints debug paths, reads env vars, and calls `sys.exit(1)` if `HF_TOKEN` is
   missing and `MOCK_MODE` is off. Set `MOCK_MODE=1` before importing anything from `src/` in tests or scripts.
-- Each task works in `TEMP_DIR/task_<id>` (`standalone` without a task), set by `DubbingPipeline._enter_workspace`
+- Each task works in `TEMP_DIR/task_<id>` (`standalone` without a task), set by `DubbingPipeline._enter_workspace` (a `TaskWorkspace`)
   for the pipeline, the synchronizer and the shared `TTSManager`. It is deleted after a finished task (kept with
   `DEBUG=1` or after a failure, so a retry reuses cached steps). Write temp files to `self.temp_dir` / `work_dir`,
   never to `TEMP_DIR` directly. Per-segment files carry the language (`raw_<lang>_<idx>.wav`,
@@ -221,7 +234,7 @@ it) in the same PR. The ones you need most often while developing:
 - `DEBUG=1` also writes `debug_<stem>/` next to the video: `report_<lang>.tsv` (one row per line: status, fill, voice,
   judge scores, what the judge heard), `drafts_<lang>.json`, `script_initial.json`/`script_fixed.json`, `speakers.json`,
   `context.json`, `media_info.json` and `refs/`. That folder is the first place to look when a run "sounds wrong".
-- Cached step results are JSON in SQLite. `_run_step` only re-runs a step when a cached path no longer exists; the
+- Cached step results are JSON in SQLite. `StepCache.run` only re-runs a step when a cached path no longer exists; the
   per-task workspace keeps those paths from pointing at another task's files.
 - Prompts in `prompts.py` are system prompts sent as chat messages with `response_format=json_object`; the model's chat
   template (applied by llama-cpp-python or the server) adds the special tokens. Don't put ChatML tokens in them.
