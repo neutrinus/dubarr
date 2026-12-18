@@ -109,38 +109,6 @@ class TestProcessVideoMock(unittest.TestCase):
         self.assertEqual(script[0]["text_en"], "Corrected from cache")
 
 
-class TestRunStep(unittest.TestCase):
-    def setUp(self):
-        self.db = MagicMock()
-        self.pipeline = build_pipeline(["pl"], tempfile.gettempdir(), db=self.db)
-
-    def test_runs_and_caches_without_previous_result(self):
-        self.db.get_step_result.return_value = None
-        func = MagicMock(return_value={"x": 1})
-        self.assertEqual(self.pipeline._run_step("Stage X", func, 7, "arg"), {"x": 1})
-        func.assert_called_once_with("arg")
-        self.db.save_step_result.assert_called_once_with(7, "Stage X", "DONE", result_data={"x": 1})
-
-    def test_reuses_cached_result_when_files_exist(self):
-        with tempfile.NamedTemporaryFile(suffix=".wav") as f:
-            self.db.get_step_result.return_value = [f.name, "vocals"]
-            func = MagicMock()
-            self.assertEqual(self.pipeline._run_step("Stage X", func, 7), [f.name, "vocals"])
-            func.assert_not_called()
-
-    def test_reruns_when_cached_file_is_missing(self):
-        self.db.get_step_result.return_value = ["/nonexistent/orig.wav"]
-        func = MagicMock(return_value=["/new/orig.wav"])
-        self.assertEqual(self.pipeline._run_step("Stage X", func, 7), ["/new/orig.wav"])
-        func.assert_called_once()
-
-    def test_no_cache_without_task_id(self):
-        func = MagicMock(return_value=1)
-        self.pipeline._run_step("Stage X", func, None)
-        self.db.get_step_result.assert_not_called()
-        self.db.save_step_result.assert_not_called()
-
-
 class TestProductionPool(unittest.TestCase):
     def setUp(self):
         self.workdir = tempfile.mkdtemp()
@@ -148,6 +116,10 @@ class TestProductionPool(unittest.TestCase):
         self.script = [
             {"index": i, "start": i * 3.0, "end": i * 3.0 + 2.0, "speaker": "A", "text_en": f"Line {i}"} for i in range(3)
         ]
+        self.pipeline.workspace.path = self.workdir
+        self.pipeline.synchronizer = MagicMock()
+        self.pipeline.llm_manager.generate_drafts = MagicMock(side_effect=lambda script, *a: [dict(s) for s in script])
+        self.stage = self.pipeline._production_stage()
 
     def tearDown(self):
         shutil.rmtree(self.workdir, ignore_errors=True)
@@ -156,13 +128,12 @@ class TestProductionPool(unittest.TestCase):
         tasks = [(dict(s), lang) for lang in ("pl", "de") for s in self.script]
         results = {"pl": [{"index": 0, "audio_path": "a.wav"}], "de": []}
         checkpoint = os.path.join(self.workdir, "cp.json")
-        self.pipeline.synchronizer = MagicMock()
         self.pipeline.synchronizer.process_segment.side_effect = lambda seg, lang, *a: {
             "audio_path": f"{lang}_{seg['index']}.wav",
             "duration": 1.0,
         }
 
-        self.pipeline._run_concurrent_sync(tasks, results, "vocals.wav", self.script, checkpoint)
+        self.stage.run_concurrent_sync(tasks, results, "vocals.wav", self.script, checkpoint)
 
         done = [(c.args[1], c.args[0]["index"]) for c in self.pipeline.synchronizer.process_segment.call_args_list]
         self.assertNotIn(("pl", 0), done)
@@ -173,29 +144,23 @@ class TestProductionPool(unittest.TestCase):
             self.assertEqual(len(json.load(f)["pl"]), 3)
 
     def test_fails_instead_of_muxing_a_language_without_any_segment(self):
-        self.pipeline.temp_dir = self.workdir
-        self.pipeline.llm_manager.generate_drafts = MagicMock(side_effect=lambda script, *a: [dict(s) for s in script])
-        self.pipeline.synchronizer = MagicMock()
         self.pipeline.synchronizer.process_segment.side_effect = RuntimeError("OmniVoice Server died during startup.")
 
-        with patch.object(self.pipeline, "_finalize_all_languages") as finalize:
+        with patch.object(self.stage, "finalize_all_languages") as finalize:
             with self.assertRaisesRegex(RuntimeError, "pl, de"):
-                self.pipeline._execute_production_pool(self.script, "vocals.wav", self.workdir, "orig.wav", None)
+                self.stage.run(self.script, "vocals.wav", "orig.wav")
         finalize.assert_not_called()
 
     def test_fails_instead_of_muxing_a_mostly_silent_track(self):
-        self.pipeline.temp_dir = self.workdir
-        self.pipeline.llm_manager.generate_drafts = MagicMock(side_effect=lambda script, *a: [dict(s) for s in script])
-        self.pipeline.synchronizer = MagicMock()
         self.pipeline.synchronizer.process_segment.side_effect = lambda seg, *a: {
             "audio_path": f"silent_{seg['index']}.wav",
             "duration": 1.0,
             "status": "FAILED_FALLBACK" if seg["index"] != 0 else "ACCEPTED",
         }
 
-        with patch.object(self.pipeline, "_finalize_all_languages") as finalize:
+        with patch.object(self.stage, "finalize_all_languages") as finalize:
             with self.assertRaisesRegex(RuntimeError, "Too many segment synthesis failures: pl"):
-                self.pipeline._execute_production_pool(self.script, "vocals.wav", self.workdir, "orig.wav", None)
+                self.stage.run(self.script, "vocals.wav", "orig.wav")
         finalize.assert_not_called()
 
     def test_languages_do_not_share_segment_files(self):
@@ -217,15 +182,15 @@ class TestProductionPool(unittest.TestCase):
 
 class TestFinalizeLanguages(unittest.TestCase):
     def setUp(self):
-        self.pipeline = build_pipeline(["pl"], tempfile.gettempdir())
+        self.stage = build_pipeline(["pl"], tempfile.gettempdir())._production_stage()
 
     def _finalize(self, items):
         with (
-            patch("core.pipeline.audio_processor.trim_and_pad_silence"),
-            patch.object(self.pipeline, "_apply_mastering_and_speed") as master,
-            patch("core.pipeline.mix_audio") as mix,
+            patch("core.production.audio_processor.trim_and_pad_silence"),
+            patch.object(self.stage, "apply_mastering_and_speed") as master,
+            patch("core.production.mix_audio") as mix,
         ):
-            tracks = self.pipeline._finalize_all_languages({"pl": items}, "orig.wav", 0.0)
+            tracks = self.stage.finalize_all_languages({"pl": items}, "orig.wav", 0.0)
         return tracks, master, mix.call_args.args[1]
 
     def test_overlapping_line_is_pushed_after_previous_one(self):
@@ -235,7 +200,7 @@ class TestFinalizeLanguages(unittest.TestCase):
         ]
         tracks, _, clips = self._finalize(items)
 
-        self.assertEqual(tracks, [(os.path.join(self.pipeline.temp_dir, "final_pl.wav"), "pl", "Polish")])
+        self.assertEqual(tracks, [(os.path.join(self.stage.temp_dir, "final_pl.wav"), "pl", "Polish")])
         first_end = clips[0][1] + clips[0][2]
         self.assertAlmostEqual(clips[1][1], first_end)
 

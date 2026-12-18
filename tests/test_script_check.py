@@ -7,7 +7,8 @@ import numpy as np
 
 from core import script_check as sc
 from core.llm_engine import LLMManager, apply_editor_flags
-from core.pipeline import DubbingPipeline, ref_file_energy, ref_file_name, script_names
+from core.script_builder import drop_hallucinations, fit_tiny_slots, script_names
+from core.voice_refs import energy_groups, ref_file_energy, ref_file_name
 from core.series_memory import SeriesMemory
 from core.tts_manager import TTSManager
 from utils import count_syllables
@@ -198,7 +199,7 @@ class TestEditorAnswer(unittest.TestCase):
             {"index": i, "start": i, "text_en": t, "asr": a}
             for i, (t, a) in enumerate([("a", "sure"), ("b", "hallucination"), ("c", "fixed")])
         ]
-        kept = DubbingPipeline._drop_hallucinations(script)
+        kept = drop_hallucinations(script)
         self.assertEqual([(s["index"], s["text_en"]) for s in kept], [(0, "a"), (1, "c")])
 
 
@@ -224,7 +225,7 @@ class TestPipelineHelpers(unittest.TestCase):
             {"start": 5.0, "end": 5.12, "text": "Absolutely incredible!"},
             {"start": 9.0, "end": 10.0, "text": "Yes."},
         ]
-        DubbingPipeline._fit_tiny_slots(lines)
+        fit_tiny_slots(lines)
         natural = count_syllables("Absolutely incredible!", "en") / 5.0
         self.assertAlmostEqual(lines[1]["end"] - lines[1]["start"], natural, delta=0.01)
         self.assertGreaterEqual(lines[1]["start"], lines[0]["end"])
@@ -233,11 +234,11 @@ class TestPipelineHelpers(unittest.TestCase):
 
     def test_energy_groups(self):
         scored = [({"energy": "shout"}, 1.0), ({"energy": None}, 0.9), ({"energy": "calm"}, 0.8)]
-        with patch("core.pipeline.EMOTION_REFS", True):
-            groups = DubbingPipeline._energy_groups(scored)
+        with patch("core.voice_refs.EMOTION_REFS", True):
+            groups = energy_groups(scored)
         self.assertEqual([(c, len(g)) for c, g in groups], [("calm", 2), ("shout", 1)])
-        with patch("core.pipeline.EMOTION_REFS", False):
-            self.assertEqual(DubbingPipeline._energy_groups(scored), [("calm", scored)])
+        with patch("core.voice_refs.EMOTION_REFS", False):
+            self.assertEqual(energy_groups(scored), [("calm", scored)])
 
 
 class TestRefOrderByEnergy(unittest.TestCase):
