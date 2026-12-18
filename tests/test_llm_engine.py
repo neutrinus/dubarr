@@ -10,13 +10,13 @@ def reply(content):
 
 class TestLLMManager(unittest.TestCase):
     def setUp(self):
-        # Patch MOCK_MODE to False to allow custom mocking of .llm
+        # Patch MOCK_MODE to False to allow custom mocking of the backend
         self.mock_mode_patcher = patch("core.llm_engine.MOCK_MODE", False)
         self.mock_mode_patcher.start()
 
         self.manager = LLMManager(model_path="fake_model.gguf", inference_lock=None, debug_mode=False, target_langs=["pl"])
-        self.manager.llm = MagicMock()
-        self.chat = self.manager.llm.create_chat_completion
+        self.manager.backend = MagicMock()
+        self.chat = self.manager.backend.chat
 
     def tearDown(self):
         self.mock_mode_patcher.stop()
@@ -261,8 +261,8 @@ class TestExternalServer(unittest.TestCase):
     def setUp(self):
         patches = [
             patch("core.llm_engine.MOCK_MODE", False),
-            patch("core.llm_engine.LLM_API_URL", "http://llama:8080/v1"),
-            patch("core.llm_engine.LLM_API_MODEL", "gemma-4"),
+            patch("core.llm_backends.LLM_API_URL", "http://llama:8080/v1"),
+            patch("core.llm_backends.LLM_API_MODEL", "gemma-4"),
         ]
         for p in patches:
             p.start()
@@ -270,7 +270,7 @@ class TestExternalServer(unittest.TestCase):
         self.manager = LLMManager(model_path="unused.gguf", inference_lock=None, target_langs=["pl"])
 
     def test_uses_server_without_loading_a_model(self):
-        with patch("infrastructure.llm_client.requests.post") as post, patch("core.llm_engine.Llama") as llama:
+        with patch("infrastructure.llm_client.requests.post") as post, patch("core.llm_backends.Llama") as llama:
             post.return_value = MagicMock(status_code=200, json=MagicMock(return_value=reply('{"final_text": "Krótko"}')))
             res = self.manager.refine_translation_by_duration("Long line", "Długa linia", 10.0, 5.0, {})
 
@@ -292,8 +292,8 @@ class TestWindowedTranslation(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.manager = LLMManager(model_path="fake_model.gguf", inference_lock=None, debug_mode=False, target_langs=["pl"])
-        self.manager.llm = MagicMock()
-        self.chat = self.manager.llm.create_chat_completion
+        self.manager.backend = MagicMock()
+        self.chat = self.manager.backend.chat
 
     def test_lines_get_a_syllable_budget_from_speech_and_pause(self):
         budget = LLMManager.syllable_budget({"start": 0.0, "end": 2.0, "max_end": 3.0})
@@ -380,8 +380,8 @@ class TestSubtitleHints(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.manager = LLMManager(model_path="fake_model.gguf", inference_lock=None, debug_mode=False, target_langs=["pl"])
-        self.manager.llm = MagicMock()
-        self.chat = self.manager.llm.create_chat_completion
+        self.manager.backend = MagicMock()
+        self.chat = self.manager.backend.chat
 
     def test_translator_sees_the_subtitle_and_the_terms(self):
         script = [

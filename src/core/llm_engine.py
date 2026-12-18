@@ -3,7 +3,6 @@ import json
 import logging
 import time
 import threading
-import gc
 import re
 from typing import List, Dict, Optional, Any
 from utils import (
@@ -31,34 +30,12 @@ from prompts import (
 from config import (
     LANG_MAP,
     MOCK_MODE,
-    LLM_MODEL_REPO,
-    LLM_API_URL,
-    LLM_API_MODEL,
-    LLM_API_KEY,
-    LLM_TIMEOUT,
-    LLM_N_CTX,
-    LLM_THREADS,
     LLM_MAX_TOKENS,
     DUB_SYLLABLES_PER_SECOND,
     TRANSLATION_WINDOW,
     GLOSSARY_MODE,
 )
-from core.gpu_manager import GPUManager
-from infrastructure.llm_client import OpenAICompatibleClient
-
-try:
-    import torch
-except ImportError:
-    torch = None
-
-try:
-    from llama_cpp import Llama, llama_supports_gpu_offload
-except (ImportError, RuntimeError, OSError):
-    logging.warning("LLM: Failed to import llama_cpp (likely missing CUDA libs). LLM will not be available.")
-    Llama = None
-
-    def llama_supports_gpu_offload():
-        return False
+from core.llm_backends import ChatBackend, LLMUnavailable, make_backend
 
 
 def speaker_name(speaker_info: Dict, speaker_id: str) -> str:
@@ -153,11 +130,9 @@ class LLMManager:
         service: Optional[Any] = None,
     ):
         self.model_path = model_path
-        self.device = "cpu"  # Default
         self.inference_lock = inference_lock
         self.debug_mode = debug_mode
         self.target_langs = target_langs or ["pl"]
-        self.llm = None
         self.service = service
         self.llm_stats = {"tokens": 0, "time": 0}
         self.ready_event = threading.Event()
@@ -166,40 +141,22 @@ class LLMManager:
         self._inference_thread_lock = threading.Lock()
         self.status = "IDLE"  # IDLE, LOADING, READY, ERROR
         # With LLM_API_URL set, inference goes to an external server and nothing is loaded here
-        self.client = (
-            OpenAICompatibleClient(LLM_API_URL, LLM_API_MODEL, LLM_API_KEY, LLM_TIMEOUT)
-            if LLM_API_URL and not MOCK_MODE
-            else None
-        )
+        self.backend: ChatBackend = make_backend(model_path, mock=MOCK_MODE)
 
     def ensure_model_downloaded(self):
         """Ensures the model file exists locally. Downloads if missing. Does NOT load to VRAM."""
-        if MOCK_MODE or self.client:
+        if MOCK_MODE:
             return
-
-        if not os.path.exists(self.model_path):
-            logging.info(f"LLM: Model not found at {self.model_path}. Starting automatic download...")
-            from huggingface_hub import hf_hub_download
-
-            repo_id = LLM_MODEL_REPO
-            filename = os.path.basename(self.model_path)
-            os.makedirs(os.path.dirname(self.model_path), exist_ok=True)
-            hf_hub_download(
-                repo_id=repo_id,
-                filename=filename,
-                local_dir=os.path.dirname(self.model_path),
-                local_dir_use_symlinks=False,
-            )
-            logging.info("LLM: Download completed successfully.")
+        self.backend.download()
 
     def load_model(self):
-        """Loads the LLM into VRAM or RAM. Skips in MOCK_MODE. Thread-safe."""
-        if self.status == "READY" or self.llm is not None:
+        """Loads the LLM into VRAM or RAM (nothing to load for a server). Skips in MOCK_MODE. Thread-safe."""
+        if self.status == "READY" or self.backend.holds_model:
             return
 
         with self._load_lock:
             # Double-check after acquiring lock
-            if self.status == "READY" or self.llm is not None:
+            if self.status == "READY" or self.backend.holds_model:
                 return
 
             self.status = "LOADING"
@@ -209,47 +166,13 @@ class LLMManager:
             self.ready_event.set()
             return
 
-        if self.client:
-            logging.info(f"LLM: Using external server at {LLM_API_URL}")
+        try:
+            self.backend.load()
             self.status = "READY"
-            self.ready_event.set()
-            return
-
-        if Llama is None:
-            logging.error("LLM: llama_cpp library is not available.")
+        except LLMUnavailable:
             self.status = "ERROR"
             self.abort_event.set()
-            raise RuntimeError("llama-cpp-python import failed. Check logs for details (missing libcuda?).")
-
-        try:
-            self.ensure_model_downloaded()
-
-            # Gemma 12B Q4 + 8k context needs approx 10GB total
-            self.device = GPUManager.get_best_gpu(needed_mb=10000, purpose="LLM (Gemma 3 12B)")
-
-            logging.info(f"LLM: Loading on {self.device}...")
-            logging.info(f"LLM: GPU Offload Supported: {llama_supports_gpu_offload()}")
-
-            # Determine params based on device type
-            if "cuda" in self.device:
-                n_gpu_layers = 99
-                main_gpu = int(self.device.split(":")[-1])
-            else:
-                n_gpu_layers = 0  # CPU mode
-                main_gpu = 0
-
-            self.llm = Llama(
-                model_path=self.model_path,
-                n_gpu_layers=n_gpu_layers,
-                main_gpu=main_gpu,
-                n_ctx=LLM_N_CTX,
-                n_batch=512,
-                n_threads=LLM_THREADS,
-                flash_attn=(n_gpu_layers > 0),  # Flash Attn only works with CUDA
-                verbose=False,
-            )
-            logging.info("LLM: Ready.")
-            self.status = "READY"
+            raise
         except Exception as e:
             logging.error(f"LLM: Load Failed: {e}")
             self.status = "ERROR"
@@ -259,14 +182,10 @@ class LLMManager:
 
     def shutdown(self):
         """Explicitly releases the LLM from VRAM."""
-        if self.llm:
+        if self.backend.holds_model:
             logging.info("LLM: Unloading model...")
-            del self.llm
-            self.llm = None
+            self.backend.unload()
             self.status = "IDLE"
-            gc.collect()
-            if torch and "cuda" in self.device:
-                torch.cuda.empty_cache()
             logging.info("LLM: Unloaded.")
 
     def _run_inference(self, messages, priority=10, **kwargs):
@@ -275,8 +194,7 @@ class LLMManager:
         if MOCK_MODE:
             return self._mock_response("\n".join(m["content"] for m in messages))
 
-        if not self.llm:
-            self.load_model()
+        self.load_model()
 
         if self.service:
 
@@ -301,12 +219,7 @@ class LLMManager:
         kwargs.setdefault("response_format", {"type": "json_object"})
         retry_budget = None
         for attempt in (1, 2):
-            if self.client:
-                res = self.client.chat(messages, **kwargs)
-            elif self.llm:
-                res = self.llm.create_chat_completion(messages=messages, **kwargs)
-            else:
-                raise RuntimeError("LLM failed to load!")
+            res = self.backend.chat(messages=messages, **kwargs)
 
             choice = res["choices"][0]
             text = choice["message"]["content"] or ""
@@ -1018,8 +931,6 @@ class LLMManager:
             json.dump(script, f, indent=2)
 
     def __del__(self):
-        if self.llm:
-            del self.llm
-            gc.collect()
-            if torch and "cuda" in self.device:
-                torch.cuda.empty_cache()
+        backend = getattr(self, "backend", None)
+        if backend is not None and backend.holds_model:
+            backend.unload()
