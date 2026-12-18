@@ -5,7 +5,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from core.pipeline import DubbingPipeline
+from core.episode import EpisodeState
+from core.script_builder import trim_repeated_words
+from core.speakers import SpeakerAnalysis
 from core.whisper_engine import WhisperManager
 
 MEDIA = {"cast": [{"actor": "Chris Rose", "character": "Play-By-Play Announcer", "gender": "male"}]}
@@ -21,12 +23,12 @@ class TestRepeatedWords(unittest.TestCase):
             _line(1055.3, 1057.9, "While other kids were learning their ABCs.", asr="fixed"),
             _line(1058.4, 1061.4, "ABCs. She was learning how to KO the competition."),
         ]
-        DubbingPipeline._trim_repeated_words(script)
+        trim_repeated_words(script)
         self.assertEqual(script[1]["text_en"], "She was learning how to KO the competition.")
 
     def test_lines_the_corrector_did_not_touch_keep_their_repetitions(self):
         script = [_line(0, 1, "We're done.", asr="sure"), _line(1.2, 2, "We're done. We're done.")]
-        DubbingPipeline._trim_repeated_words(script)
+        trim_repeated_words(script)
         self.assertEqual(script[1]["text_en"], "We're done. We're done.")
 
     def test_a_whole_repeated_line_or_another_speaker_stays(self):
@@ -35,7 +37,7 @@ class TestRepeatedWords(unittest.TestCase):
             _line(1.1, 2, "Yeah!"),
             _line(2.1, 3, "Yeah! Go!", speaker="S6"),
         ]
-        DubbingPipeline._trim_repeated_words(script)
+        trim_repeated_words(script)
         self.assertEqual([s["text_en"] for s in script], ["Yeah!", "Yeah!", "Yeah! Go!"])
 
 
@@ -54,38 +56,37 @@ class TestSecondHearing(unittest.TestCase):
 
 class TestDoubtedName(unittest.TestCase):
     def _pipe(self):
-        pipe = DubbingPipeline.__new__(DubbingPipeline)
-        pipe.target_langs = ["pl"]
-        pipe.media_info = MEDIA
-        pipe.speaker_info = {"S3": {"name": "Chris Rose", "gender": "male"}}
-        return pipe
+        episode = EpisodeState(
+            target_langs=["pl"], media_info=MEDIA, speaker_info={"S3": {"name": "Chris Rose", "gender": "male"}}
+        )
+        return SpeakerAnalysis(episode, "/tmp")
 
     def _check(self, pipe, script):
         with (
-            patch("core.pipeline.MOCK_MODE", False),
-            patch("core.pipeline.speaker_pitch", return_value=255.0),
+            patch("core.speakers.MOCK_MODE", False),
+            patch("core.speakers.speaker_pitch", return_value=255.0),
         ):
-            pipe._check_genders({"S3": ["m.wav"]}, script)
+            pipe.check_genders({"S3": ["m.wav"]}, script)
 
     def test_the_cast_keeps_a_male_name_nobody_doubts(self):
         pipe = self._pipe()
         self._check(pipe, [_line(0, 1, "Hello.", speaker="S3")])
-        self.assertEqual(pipe.speaker_info["S3"]["gender"], "male")
+        self.assertEqual(pipe.episode.speaker_info["S3"]["gender"], "male")
 
     def test_the_cast_fixes_the_analysis_gender_of_a_name(self):
         pipe = self._pipe()
-        pipe.speaker_info["S3"]["gender"] = "female"
+        pipe.episode.speaker_info["S3"]["gender"] = "female"
         self._check(pipe, [_line(0, 1, "Hello.", speaker="S3")])
-        self.assertEqual(pipe.speaker_info["S3"]["gender"], "male")
-        self.assertNotIn("gender_measured", pipe.speaker_info["S3"])
+        self.assertEqual(pipe.episode.speaker_info["S3"]["gender"], "male")
+        self.assertNotIn("gender_measured", pipe.episode.speaker_info["S3"])
 
     def test_a_doubted_name_leaves_the_gender_alone(self):
         pipe = self._pipe()
-        pipe.speaker_info["S3"]["gender"] = "female"
+        pipe.episode.speaker_info["S3"]["gender"] = "female"
         line = _line(0, 1, "Let's go to my partners, the broadcasting machine Chris Rose.", speaker="S3")
         line["speaker_doubt"] = "Chris Rose is referring to himself in the third person"
         self._check(pipe, [line])
-        self.assertEqual(pipe.speaker_info["S3"]["gender"], "female")
+        self.assertEqual(pipe.episode.speaker_info["S3"]["gender"], "female")
 
 
 if __name__ == "__main__":

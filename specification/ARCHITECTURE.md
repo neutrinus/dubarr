@@ -21,7 +21,21 @@ The system is designed as a **Modular Monolith** with a clear separation between
 ### 2.2. Core Layer (`src/core`)
 - **Responsibility:** Contains all business logic, the dubbing pipeline, and orchestration.
 - **Key Components:**
-    - `pipeline.py`: The central workflow engine (stages, step caching, Stage 5 pool, mix, mux).
+    - `pipeline.py`: `DubbingPipeline`, the orchestrator: runs the stages in order and wires them together. It holds
+      no stage logic of its own.
+    - `workspace.py`: `TaskWorkspace` (the task's folder under `TEMP_DIR`, its debug folder, the Stage 5 checkpoint
+      path, cleanup) and `StepCache` (stage results cached in `job_steps`, Spec 003).
+    - `episode.py`: `EpisodeState`, what one run learns about its video (media info, speakers, genders, voiceprints,
+      voice-bank matches, glossary and terms, reference clips). The stages share this one object instead of fields
+      on the pipeline.
+    - `script_builder.py`: Stage 2a, pure functions from Whisper segments and diarization to dialogue units.
+    - `subtitle_sources.py`: `SubtitleSources`, the subtitles of one video (sidecar or embedded, source and target
+      languages, SDH labels).
+    - `speakers.py`: `SpeakerAnalysis`, Stage 2c speaker check, shout/calm merges, energy classes, the gender chain.
+    - `voice_refs.py`: `VoiceRefExtractor`, Stage 4 reference clips.
+    - `production.py`: `ProductionStage`, Stages 5-6 (drafts and terms, voice design and audition, the sync pool with
+      its checkpoint, placement, mastering, mix).
+    - `series_update.py`: what a finished episode leaves in the series memory (Spec 006).
     - `worker.py`: Background worker that picks tasks from the database queue.
     - `gpu_services.py`: Resource-bound services (LLM, TTS) that serialize GPU access via priority queues (internal RPC).
     - `gpu_manager.py`: Picks the CUDA device with the most free VRAM.
@@ -33,7 +47,10 @@ The system is designed as a **Modular Monolith** with a clear separation between
     - `subtitles.py`: Sidecar and embedded subtitles: cues by language, alignment to lines, SDH names (Spec 001).
     - `script_check.py`: Stage 2c script verification, energy classes, shout/calm merge (Spec 001).
     - `whisper_engine.py`, `diarization_engine.py`, `audio.py`: ASR, speaker diarization, Demucs and ffmpeg mixing.
-    - `llm_engine.py`: Analysis, transcript correction, translation and refinement.
+    - `llm_engine.py`: `LLMManager`: prompts, retries and JSON parsing for analysis, transcript correction,
+      translation and refinement.
+    - `llm_backends.py`: where the LLM runs, behind one `chat()` interface: `LlamaCppBackend` (GGUF in this
+      process) or `ServerBackend` (OpenAI-compatible server, `LLM_API_URL`).
     - `tts_manager.py`: Voice reference selection and Text-to-Speech calls.
     - `report.py`: Per-line production report.
 
@@ -80,6 +97,10 @@ The system is designed as a **Modular Monolith** with a clear separation between
 
 -   **Single Python Environment:** The Docker image has one Python 3.12 venv (`.venv`) for the app, Whisper, Pyannote,
     Demucs, llama-cpp and OmniVoice.
+-   **Stages as modules, state in one object:** each stage is a module in `src/core` that works on the shared
+    `EpisodeState` and the task's `TaskWorkspace`; `DubbingPipeline` only calls them in order. A new stage gets its
+    own module, not a method on the pipeline. Speech synthesis has no backend interface on purpose: OmniVoice is the
+    only TTS.
 -   **Step Caching:** The pipeline checks `job_steps` in the DB before running a stage. If a result exists, it's skipped. This allows resuming failed jobs without re-processing expensive steps.
 -   **Internal RPC (GPU Services):** Resource-heavy tasks (LLM, TTS) are offloaded to dedicated service threads with priority queues.
     -   **LLM Stability:** Due to thread-safety limitations in `llama-cpp-python` (CUDA), the `LLMService` is restricted to **1 worker thread** to prevent Segmentation Faults.

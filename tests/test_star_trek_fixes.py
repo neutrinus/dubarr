@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import patch
 
 from core.media_context import cast_gender
-from core.pipeline import DubbingPipeline
+from core.episode import EpisodeState
+from core.script_builder import clamp_stretched, drop_unheard_gap_segments
+from core.speakers import SpeakerAnalysis
 from utils import check_polish_spelling, strip_title
 
 MEDIA = {
@@ -23,7 +25,7 @@ class TestGapHallucinations(unittest.TestCase):
         ]
         diar = [{"start": 99.9, "end": 101.6, "speaker": "S3"}]
         cues = [(199.8, 201.2, "Captain?")]
-        kept = DubbingPipeline._drop_unheard_gap_segments(trans, diar, cues)
+        kept = drop_unheard_gap_segments(trans, diar, cues)
         self.assertEqual([t["text"] for t in kept], ["Space.", "Obey me!", "Captain?"])
 
 
@@ -31,16 +33,16 @@ class TestStretchedWindow(unittest.TestCase):
     def test_window_goes_where_the_speech_is(self):
         seg = {"start": 1223.98, "end": 1240.5, "text": "That's the heart of a galaxy, Captain."}
         diar = [{"start": 1238.9, "end": 1240.4, "speaker": "K"}]
-        out = DubbingPipeline._clamp_stretched(seg, diar)
+        out = clamp_stretched(seg, diar)
         self.assertLessEqual(out["start"], 1238.9)
         self.assertGreater(out["start"], 1234.0)
         self.assertLessEqual(out["end"], 1240.5)
 
     def test_without_speech_it_keeps_the_start(self):
         seg = {"start": 10.0, "end": 40.0, "text": "Ready for battle."}
-        self.assertEqual(DubbingPipeline._clamp_stretched(seg, [])["start"], 10.0)
+        self.assertEqual(clamp_stretched(seg, [])["start"], 10.0)
         short = {"start": 10.0, "end": 12.0, "text": "Ready for battle."}
-        self.assertIs(DubbingPipeline._clamp_stretched(short, []), short)
+        self.assertIs(clamp_stretched(short, []), short)
 
 
 class TestCastGender(unittest.TestCase):
@@ -52,21 +54,21 @@ class TestCastGender(unittest.TestCase):
         self.assertIsNone(cast_gender({}, "Kirk"))
 
     def test_the_cast_decides_and_the_pitch_does_not(self):
-        pipe = DubbingPipeline.__new__(DubbingPipeline)
-        pipe.target_langs = ["pl"]
-        pipe.media_info = MEDIA
-        pipe.speaker_info = {
+        pipe = SpeakerAnalysis(EpisodeState(target_langs=["pl"], media_info=MEDIA), "/tmp")
+        pipe.episode.speaker_info = {
             "S7": {"name": "Captain James Tiberius Kirk", "gender": "female"},
             "S0": {"name": "Lt. Nyota Uhura", "gender": "female"},
         }
         with (
-            patch("core.pipeline.MOCK_MODE", False),
-            patch("core.pipeline.speaker_pitch", return_value=244.0),
+            patch("core.speakers.MOCK_MODE", False),
+            patch("core.speakers.speaker_pitch", return_value=244.0),
         ):
-            pipe._check_genders({"S7": ["k.wav"], "S0": ["u.wav"]})
-        self.assertEqual(pipe.speaker_info["S7"]["gender"], "male")
-        self.assertEqual(pipe.speaker_info["S7"]["name"], "Captain James Tiberius Kirk")
-        self.assertEqual((pipe.speaker_info["S0"]["gender"], pipe.speaker_info["S0"]["name"]), ("female", "Lt. Nyota Uhura"))
+            pipe.check_genders({"S7": ["k.wav"], "S0": ["u.wav"]})
+        self.assertEqual(pipe.episode.speaker_info["S7"]["gender"], "male")
+        self.assertEqual(pipe.episode.speaker_info["S7"]["name"], "Captain James Tiberius Kirk")
+        self.assertEqual(
+            (pipe.episode.speaker_info["S0"]["gender"], pipe.episode.speaker_info["S0"]["name"]), ("female", "Lt. Nyota Uhura")
+        )
 
 
 class TestGlossaryNames(unittest.TestCase):

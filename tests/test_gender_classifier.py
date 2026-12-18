@@ -4,7 +4,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from core.gender_classifier import GenderClassifier, speaker_clips
-from core.pipeline import DubbingPipeline
+from core.episode import EpisodeState
+from core.speakers import SpeakerAnalysis
 
 
 class TestGenderClassifier(unittest.TestCase):
@@ -46,22 +47,19 @@ class TestGenderClassifier(unittest.TestCase):
 
 class TestLastResort(unittest.TestCase):
     def check(self, speaker_info, verdict, script=None, media=None):
-        pipe = DubbingPipeline.__new__(DubbingPipeline)
-        pipe.target_langs = ["pl"]
-        pipe.temp_dir = "/tmp"
-        pipe.media_info = media or {}
-        pipe.speaker_info = speaker_info
+        episode = EpisodeState(target_langs=["pl"], media_info=media or {}, speaker_info=speaker_info)
+        pipe = SpeakerAnalysis(episode, "/tmp")
         clf = MagicMock(enabled=True)
         clf.classify.return_value = verdict
         with (
-            patch("core.pipeline.MOCK_MODE", False),
-            patch("core.pipeline.GenderClassifier", return_value=clf),
-            patch("core.pipeline.script_check.load_samples", return_value=np.zeros(16000)),
-            patch("core.pipeline.speaker_pitch", return_value=None),
+            patch("core.speakers.MOCK_MODE", False),
+            patch("core.speakers.GenderClassifier", return_value=clf),
+            patch("core.speakers.script_check.load_samples", return_value=np.zeros(16000)),
+            patch("core.speakers.speaker_pitch", return_value=None),
         ):
-            pipe._check_genders({spk: ["r.wav"] for spk in speaker_info}, script or [], "vocals.mp3")
+            pipe.check_genders({spk: ["r.wav"] for spk in speaker_info}, script or [], "vocals.mp3")
         clf.shutdown.assert_called_once()
-        return pipe.speaker_info
+        return episode.speaker_info
 
     def test_decides_for_an_unnamed_speaker(self):
         # MythBusters' narrator: "Unknown, female" from the analysis
